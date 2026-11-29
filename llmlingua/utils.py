@@ -120,6 +120,77 @@ def get_pure_token(token, model_name):
         raise NotImplementedError()
 
 
+# Scripts that are written without spaces between words: CJK ideographs, kana,
+# CJK and fullwidth punctuation, Thai, Lao, Myanmar and Khmer. Hangul is not
+# included because Korean separates words with spaces.
+_NO_SPACE_SCRIPT_RANGES = (
+    (0x0E00, 0x0EFF),  # Thai, Lao
+    (0x1000, 0x109F),  # Myanmar
+    (0x1780, 0x17FF),  # Khmer
+    (0x2E80, 0x2FDF),  # CJK radicals, Kangxi radicals
+    (0x3000, 0x303F),  # CJK symbols and punctuation
+    (0x3040, 0x30FF),  # Hiragana, Katakana
+    (0x3100, 0x312F),  # Bopomofo
+    (0x31A0, 0x31FF),  # Bopomofo extended, CJK strokes, Katakana extensions
+    (0x3300, 0x4DBF),  # CJK compatibility, CJK extension A
+    (0x4E00, 0x9FFF),  # CJK unified ideographs
+    (0xF900, 0xFAFF),  # CJK compatibility ideographs
+    (0xFE30, 0xFE4F),  # CJK compatibility forms
+    (0xFF00, 0xFF9F),  # Fullwidth forms, halfwidth Katakana
+    (0x20000, 0x323AF),  # CJK extensions B-H
+)
+
+
+def is_no_space_script_char(char):
+    code = ord(char)
+    return any(start <= code <= end for start, end in _NO_SPACE_SCRIPT_RANGES)
+
+
+def merge_words_without_space(words, labels, space_before, model_name):
+    """
+    Group the kept words (label 1) of a chunk so that
+    `tokenizer.convert_tokens_to_string` does not insert a space between two
+    words that the original text wrote without whitespace, when at least one
+    side of that junction is a character of a script written without spaces
+    (e.g. "東 京" -> "東京"). `space_before[i]` tells whether the original text
+    had whitespace right before word i. A dropped word or a dropped whitespace
+    word (e.g. a restored "\\n") between two kept words also counts as a space.
+
+    Returns the grouped words, or None if nothing was merged, so that callers
+    can keep the previous output unchanged for space-delimited text.
+    """
+    is_xlmr = (
+        "xlm-roberta-large" in model_name
+        or "slingua" in model_name.lower()
+        or "securitylingua" in model_name.lower()
+    )
+    groups, last_text = [], ""
+    has_space, merged = False, False
+    for word, label, space in zip(words, labels, space_before):
+        has_space = has_space or space
+        if not label:
+            has_space = has_space or any(c.isspace() for c in word)
+            continue
+        text = word[1:] if is_xlmr and word.startswith("▁") else word
+        if (
+            groups
+            and not has_space
+            and last_text
+            and text
+            and (
+                is_no_space_script_char(last_text[-1])
+                or is_no_space_script_char(text[0])
+            )
+        ):
+            groups[-1] += text
+            merged = True
+        else:
+            groups.append(word)
+        last_text = text
+        has_space = False
+    return groups if merged else None
+
+
 def process_structured_json_data(json_data, json_config):
     if isinstance(json_config, str):
         with open(json_config, "r") as file:

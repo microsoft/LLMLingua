@@ -26,6 +26,7 @@ from .utils import (
     TokenClfDataset,
     get_pure_token,
     is_begin_of_new_word,
+    merge_words_without_space,
     process_structured_json_data,
     remove_consecutive_commas,
     replace_added_token,
@@ -838,15 +839,18 @@ class PromptCompressor:
 
         n_original_token = 0
         context_chunked = []
+        context_chunked_spaces = []
         for i in range(len(context)):
             n_original_token += self.get_token_length(
                 context[i], use_oai_tokenizer=True
             )
             for ori_token, new_token in token_map.items():
                 context[i] = context[i].replace(ori_token, new_token)
-            context_chunked.append(
-                self.__chunk_context(context[i], chunk_end_tokens=chunk_end_tokens)
+            chunks, chunk_spaces = self.__chunk_context(
+                context[i], chunk_end_tokens=chunk_end_tokens
             )
+            context_chunked.append(chunks)
+            context_chunked_spaces.append(chunk_spaces)
 
         if use_context_level_filter:
             # want use_context_level_filter but do not specify any parameters in context level?
@@ -885,12 +889,14 @@ class PromptCompressor:
             )
 
             reserved_context = []
+            reserved_context_spaces = []
             context_label = [False] * len(context_probs)
             for i, p in enumerate(context_probs):
                 if p >= threshold or (
                     force_context_ids is not None and i in force_context_ids
                 ):
                     reserved_context.append(context_chunked[i])
+                    reserved_context_spaces.append(context_chunked_spaces[i])
                     context_label[i] = True
             n_reserved_token = 0
             for chunks in reserved_context:
@@ -903,6 +909,7 @@ class PromptCompressor:
                 compressed_context, word_list, word_label_list = self.__compress(
                     reserved_context,
                     reduce_rate=max(0, 1 - rate),
+                    context_space_list=reserved_context_spaces,
                     token_to_word=token_to_word,
                     force_tokens=force_tokens,
                     token_map=token_map,
@@ -913,6 +920,7 @@ class PromptCompressor:
                 compressed_context, word_list, word_label_list = self.__compress(
                     reserved_context,
                     reduce_rate=0,
+                    context_space_list=reserved_context_spaces,
                     token_to_word=token_to_word,
                     force_tokens=force_tokens,
                     token_map=token_map,
@@ -961,6 +969,7 @@ class PromptCompressor:
             compressed_context, word_list, word_label_list = self.__compress(
                 context_chunked,
                 reduce_rate=max(0, 1 - rate),
+                context_space_list=context_chunked_spaces,
                 token_to_word=token_to_word,
                 force_tokens=force_tokens,
                 token_map=token_map,
@@ -971,6 +980,7 @@ class PromptCompressor:
             compressed_context, word_list, word_label_list = self.__compress(
                 context_chunked,
                 reduce_rate=0,
+                context_space_list=context_chunked_spaces,
                 token_to_word=token_to_word,
                 force_tokens=force_tokens,
                 token_map=token_map,
@@ -2265,25 +2275,105 @@ class PromptCompressor:
         max_len = self.max_seq_len - 2
         origin_list = []
         origin_tokens = self.tokenizer.tokenize(origin_text)
+        token_spaces = self.__get_token_spaces(origin_text, origin_tokens)
+        space_list = []
         n = len(origin_tokens)
         st = 0
         while st < n:
             if st + max_len > n - 1:
-                chunk = self.tokenizer.convert_tokens_to_string(origin_tokens[st:n])
-                origin_list.append(chunk)
-                break
+                ed = n - 1
             else:
                 ed = st + max_len
                 for j in range(0, ed - st):
                     if origin_tokens[ed - j] in chunk_end_tokens:
                         ed = ed - j
                         break
-                chunk = self.tokenizer.convert_tokens_to_string(
-                    origin_tokens[st : ed + 1]
-                )
-                origin_list.append(chunk)
-                st = ed + 1
-        return origin_list
+            chunk = self.tokenizer.convert_tokens_to_string(origin_tokens[st : ed + 1])
+            origin_list.append(chunk)
+            # the spacing flags are only usable if the chunk string is
+            # re-tokenized into the same tokens
+            if (
+                token_spaces is not None
+                and self.tokenizer.tokenize(chunk) == origin_tokens[st : ed + 1]
+            ):
+                space_list.append(token_spaces[st : ed + 1])
+            else:
+                space_list.append(None)
+            st = ed + 1
+        return origin_list, space_list
+
+    def __get_token_spaces(self, text, tokens):
+        """
+        For each token of `text`, whether the text has whitespace between the
+        previous token and this one. `convert_tokens_to_string` loses this
+        information (e.g. it puts a space between all CJK characters for
+        WordPiece tokenizers), so it is computed from the offset mapping.
+        Returns None if offsets are not available (slow tokenizers).
+        """
+        try:
+            encoding = self.tokenizer(
+                text, add_special_tokens=False, return_offsets_mapping=True
+            )
+        except NotImplementedError:
+            return None
+        if self.tokenizer.convert_ids_to_tokens(encoding["input_ids"]) != tokens:
+            return None
+        token_spaces, prev_end = [], 0
+        for start, end in encoding["offset_mapping"]:
+            token_spaces.append(any(c.isspace() for c in text[prev_end:start]))
+            prev_end = max(prev_end, end)
+        return token_spaces
+
+    def __get_word_spaces(self, tokens, token_spaces, force_tokens, token_map):
+        # mirrors the word boundaries of __merge_token_to_word
+        word_spaces = []
+        for token, space in zip(tokens, token_spaces):
+            if token in self.special_tokens:
+                continue
+            elif is_begin_of_new_word(token, self.model_name, force_tokens, token_map):
+                word_spaces.append(space)
+        return word_spaces
+
+    def __join_words(
+        self,
+        tokens,
+        token_spaces,
+        force_tokens,
+        token_map,
+        words=None,
+        word_labels=None,
+    ):
+        """
+        Builds the output string of a chunk from the words kept by
+        `word_labels` (all words by default), without adding spaces that the
+        original text did not have next to characters of scripts written
+        without spaces (e.g. CJK). Returns None when this changes nothing or
+        the spacing flags are not available; the caller then keeps the usual
+        `convert_tokens_to_string` output.
+        """
+        if token_spaces is None or len(tokens) != len(token_spaces):
+            return None
+        if words is None:
+            words, _, _ = self.__merge_token_to_word(
+                tokens,
+                [1.0] * len(tokens),
+                force_tokens=force_tokens,
+                token_map=token_map,
+                force_reserve_digit=False,
+            )
+        if word_labels is None:
+            word_labels = [1] * len(words)
+        word_spaces = self.__get_word_spaces(
+            tokens, token_spaces, force_tokens, token_map
+        )
+        if not (len(words) == len(word_spaces) == len(word_labels)):
+            return None
+        groups = merge_words_without_space(
+            words, word_labels, word_spaces, self.model_name
+        )
+        if groups is None:
+            return None
+        return self.tokenizer.convert_tokens_to_string(groups)
 
     def __merge_token_to_word(
         self, tokens, token_probs, force_tokens, token_map, force_reserve_digit
@@ -2343,11 +2433,15 @@ class PromptCompressor:
         token_map: dict = {},
         force_reserve_digit: bool = False,
         drop_consecutive: bool = False,
+        context_space_list: list = None,
     ):
         def split_string_to_words(input_string):
             pattern = r'\b\w+\b|[<>=/!@#$%^&*()?":{}|\\`~;_+-]'
             result = re.findall(pattern, input_string)
             return result
+
+        if context_space_list is None:
+            context_space_list = [[None] * len(chunks) for chunks in context_list]
 
         if reduce_rate <= 0:
             words, word_labels = [], []
@@ -2356,21 +2450,31 @@ class PromptCompressor:
                 chunk_words = []
                 chunk_word_labels = []
                 for j in range(len(chunk_list)):
+                    no_space_chunk = self.__join_words(
+                        self.tokenizer.tokenize(chunk_list[j]),
+                        context_space_list[i][j],
+                        force_tokens=force_tokens,
+                        token_map=token_map,
+                    )
                     # replace to original token
                     for ori_token, new_token in token_map.items():
                         chunk_list[j] = chunk_list[j].replace(new_token, ori_token)
                     ws = split_string_to_words(chunk_list[j])
                     chunk_words.extend(ws)
                     chunk_word_labels.extend([1 for _ in range(len(ws))])
+                    if no_space_chunk is not None:
+                        chunk_list[j] = no_space_chunk
                 context_list[i] = "".join(chunk_list)
                 words.append(chunk_words)
                 word_labels.append(chunk_word_labels)
             return context_list, words, word_labels
 
         chunk_list = []
-        for chunks in context_list:
-            for c in chunks:
+        chunk_space_list = []
+        for chunks, chunk_spaces in zip(context_list, context_space_list):
+            for c, c_spaces in zip(chunks, chunk_spaces):
                 chunk_list.append(c)
+                chunk_space_list.append(c_spaces)
 
         dataset = TokenClfDataset(
             chunk_list, tokenizer=self.tokenizer, max_len=self.max_seq_len
@@ -2461,6 +2565,20 @@ class PromptCompressor:
                         else:
                             word_labels.append(0)
                     keep_str = self.tokenizer.convert_tokens_to_string(keep_words)
+                    token_spaces = chunk_space_list[len(compressed_chunk_list)]
+                    if token_spaces is not None:
+                        # the model input row is: [CLS] chunk tokens [SEP]
+                        token_spaces = [False] + token_spaces + [False]
+                    no_space_str = self.__join_words(
+                        tokens,
+                        token_spaces,
+                        force_tokens=force_tokens,
+                        token_map=token_map,
+                        words=words,
+                        word_labels=word_labels,
+                    )
+                    if no_space_str is not None:
+                        keep_str = no_space_str
                     if "xlm-roberta-large" in self.model_name:
                         for i in range(len(words)):
                             words[i] = words[i].lstrip("▁")
