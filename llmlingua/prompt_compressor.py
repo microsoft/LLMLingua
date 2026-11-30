@@ -26,6 +26,7 @@ from .utils import (
     TokenClfDataset,
     get_pure_token,
     is_begin_of_new_word,
+    is_sentencepiece_model,
     merge_words_without_space,
     process_structured_json_data,
     remove_consecutive_commas,
@@ -2327,11 +2328,15 @@ class PromptCompressor:
     def __get_word_spaces(self, tokens, token_spaces, force_tokens, token_map):
         # mirrors the word boundaries of __merge_token_to_word
         word_spaces = []
+        prev_token = None
         for token, space in zip(tokens, token_spaces):
             if token in self.special_tokens:
                 continue
-            elif is_begin_of_new_word(token, self.model_name, force_tokens, token_map):
+            if is_begin_of_new_word(
+                token, self.model_name, force_tokens, token_map, prev_token
+            ):
                 word_spaces.append(space)
+            prev_token = token
         return word_spaces
 
     def __join_words(
@@ -2347,11 +2352,12 @@ class PromptCompressor:
         Builds the output string of a chunk from the words kept by
         `word_labels` (all words by default), without adding spaces that the
         original text did not have next to characters of scripts written
-        without spaces (e.g. CJK). Returns None when this changes nothing or
-        the spacing flags are not available; the caller then keeps the usual
-        `convert_tokens_to_string` output.
+        without spaces (e.g. CJK). Returns None when this changes nothing, or
+        when the spacing flags are not available for a WordPiece model; the
+        caller then keeps the usual `convert_tokens_to_string` output.
         """
-        if token_spaces is None or len(tokens) != len(token_spaces):
+        has_spaces = token_spaces is not None and len(tokens) == len(token_spaces)
+        if not has_spaces and not is_sentencepiece_model(self.model_name):
             return None
         if words is None:
             words, _, _ = self.__merge_token_to_word(
@@ -2363,9 +2369,13 @@ class PromptCompressor:
             )
         if word_labels is None:
             word_labels = [1] * len(words)
-        word_spaces = self.__get_word_spaces(
-            tokens, token_spaces, force_tokens, token_map
-        )
+        if has_spaces:
+            word_spaces = self.__get_word_spaces(
+                tokens, token_spaces, force_tokens, token_map
+            )
+        else:
+            # without offsets, "▁" still marks whitespace before a word
+            word_spaces = [word.startswith("▁") for word in words]
         if not (len(words) == len(word_spaces) == len(word_labels)):
             return None
         groups = merge_words_without_space(
@@ -2382,11 +2392,16 @@ class PromptCompressor:
         word_probs = []
         word_probs_no_force = []
 
+        prev_token = None
         for token, prob in zip(tokens, token_probs):
             if token in self.special_tokens:
                 continue
+            is_new_word = is_begin_of_new_word(
+                token, self.model_name, force_tokens, token_map, prev_token
+            )
+            prev_token = token
             # add a new word
-            elif is_begin_of_new_word(token, self.model_name, force_tokens, token_map):
+            if is_new_word:
                 pure_token = get_pure_token(token, self.model_name)
                 prob_no_force = prob
                 if pure_token in force_tokens or pure_token in set(token_map.values()):

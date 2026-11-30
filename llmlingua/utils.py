@@ -78,7 +78,7 @@ def seed_everything(seed: int):
     torch.backends.cudnn.benchmark = False
 
 
-def is_begin_of_new_word(token, model_name, force_tokens, token_map):
+def is_begin_of_new_word(token, model_name, force_tokens, token_map, prev_token=None):
     if "bert-base-multilingual-cased" in model_name \
             or "tinybert" in model_name.lower() \
             or "mobilebert" in model_name.lower():
@@ -96,7 +96,19 @@ def is_begin_of_new_word(token, model_name, force_tokens, token_map):
             or token in set(token_map.values())
         ):
             return True
-        return token.startswith("▁")
+        if token.startswith("▁"):
+            return True
+        # SentencePiece only marks word starts after whitespace, so text in
+        # scripts written without spaces (e.g. Chinese, Japanese) would merge
+        # into one "word" per sentence. Split it at token boundaries instead.
+        return (
+            prev_token is not None
+            and prev_token != "▁"
+            and (
+                is_no_space_script_char(token[0])
+                or is_no_space_script_char(prev_token[-1])
+            )
+        )
     else:
         raise NotImplementedError()
 
@@ -146,6 +158,15 @@ def is_no_space_script_char(char):
     return any(start <= code <= end for start, end in _NO_SPACE_SCRIPT_RANGES)
 
 
+def is_sentencepiece_model(model_name):
+    # models whose words are marked with "▁" (XLM-RoBERTa based)
+    return (
+        "xlm-roberta-large" in model_name
+        or "slingua" in model_name.lower()
+        or "securitylingua" in model_name.lower()
+    )
+
+
 def merge_words_without_space(words, labels, space_before, model_name):
     """
     Group the kept words (label 1) of a chunk so that
@@ -156,20 +177,25 @@ def merge_words_without_space(words, labels, space_before, model_name):
     had whitespace right before word i. A dropped word or a dropped whitespace
     word (e.g. a restored "\\n") between two kept words also counts as a space.
 
-    Returns the grouped words, or None if nothing was merged, so that callers
-    can keep the previous output unchanged for space-delimited text.
+    For "▁"-marked (XLM-RoBERTa) words, `convert_tokens_to_string` glues a kept
+    word without "▁" to the previous one. When the dropped words between them
+    contain text of a script written without spaces, a "▁" is added if the
+    original had whitespace in that gap, or if gluing would fuse two letters or
+    digits (e.g. "2024" + "3" when "年" is dropped from "2024年3月").
+
+    Returns the grouped words, or None if nothing changed, so that callers can
+    keep the previous output unchanged for space-delimited text.
     """
-    is_xlmr = (
-        "xlm-roberta-large" in model_name
-        or "slingua" in model_name.lower()
-        or "securitylingua" in model_name.lower()
-    )
+    is_xlmr = is_sentencepiece_model(model_name)
     groups, last_text = [], ""
-    has_space, merged = False, False
+    has_space, gap_no_space_script, changed = False, False, False
     for word, label, space in zip(words, labels, space_before):
         has_space = has_space or space
         if not label:
             has_space = has_space or any(c.isspace() for c in word)
+            gap_no_space_script = gap_no_space_script or any(
+                is_no_space_script_char(c) for c in word
+            )
             continue
         text = word[1:] if is_xlmr and word.startswith("▁") else word
         if (
@@ -183,12 +209,31 @@ def merge_words_without_space(words, labels, space_before, model_name):
             )
         ):
             groups[-1] += text
-            merged = True
+            changed = True
         else:
+            if (
+                is_xlmr
+                and groups
+                and gap_no_space_script
+                and not word.startswith("▁")
+                and (
+                    has_space
+                    or (
+                        last_text
+                        and text
+                        and last_text[-1].isalnum()
+                        and text[0].isalnum()
+                        and not is_no_space_script_char(last_text[-1])
+                        and not is_no_space_script_char(text[0])
+                    )
+                )
+            ):
+                word = "▁" + word
+                changed = True
             groups.append(word)
         last_text = text
-        has_space = False
-    return groups if merged else None
+        has_space, gap_no_space_script = False, False
+    return groups if changed else None
 
 
 def process_structured_json_data(json_data, json_config):
