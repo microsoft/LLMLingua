@@ -1791,6 +1791,8 @@ class PromptCompressor:
             response_input_ids = self.tokenizer(
                 response_word, add_special_tokens=False
             )["input_ids"]
+            if not response_input_ids:
+                return response_word
             response_set, response_c = set(response_input_ids), defaultdict(list)
             for idx in range(M):
                 if original_input_ids[idx] in response_set:
@@ -1833,7 +1835,9 @@ class PromptCompressor:
         recovered_response_words = []
         l = 0
         while l < N:
-            if response_words[l] not in compressed_prompt:
+            # An empty word (from a leading, trailing or repeated space in the
+            # response) is a substring of every prompt: keep it as it is.
+            if not response_words[l] or response_words[l] not in compressed_prompt:
                 recovered_response_words.append(response_words[l])
                 l += 1
                 continue
