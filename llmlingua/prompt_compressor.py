@@ -2320,7 +2320,9 @@ class PromptCompressor:
                     if force_reserve_digit and bool(re.search(r"\d", token))
                     else prob
                 )
-                word_probs_no_force[-1].append(prob_no_force)
+                # the unforced score of this subword (``prob`` is never
+                # forced here), not the score of the word's first subword
+                word_probs_no_force[-1].append(prob)
 
         return words, word_probs, word_probs_no_force
 
