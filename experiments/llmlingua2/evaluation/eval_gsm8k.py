@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+from decimal import Decimal
 
 from tqdm import tqdm
 from utils import load_model_and_tokenizer, query_llm
@@ -100,14 +101,14 @@ def parse_pred_ans(filename):
 
 
 def get_result(text: str):
-    pattern = "\d*\.?\d+"
+    pattern = r"-?\d*\.?\d+"
     res = re.findall(pattern, text)
     return res[-1] if res else ""
 
 
 def test_answer(pred_str, ans_str):
     pred, gold = get_result(pred_str), get_result(ans_str)
-    return pred == gold
+    return bool(pred and gold) and Decimal(pred) == Decimal(gold)
 
 
 def predict():
