@@ -43,24 +43,9 @@ def predict():
     model, tokenizer = load_model_and_tokenizer(args.model_name_or_path)
 
     results = defaultdict(dict)
-    results_list = defaultdict(list)
     if os.path.exists(args.save_path):
         prev_results = json.load(open(args.save_path))
         results.update(prev_results)
-    if os.path.exists(
-        os.path.join(
-            os.path.dirname(args.save_path),
-            os.path.basename(args.save_path).replace("answer", "answer_list"),
-        )
-    ):
-        results_list = json.load(
-            open(
-                os.path.join(
-                    os.path.dirname(args.save_path),
-                    os.path.basename(args.save_path).replace("answer", "answer_list"),
-                )
-            )
-        )
 
     prompt = "Write a high-quality answer for the given question using the provided meeting transcript (which may be compressed).\n{transcript}\nQuestion:{question}\nAnswer:"
     for sample in tqdm(data):
@@ -100,36 +85,27 @@ def predict():
         results[sample_idx]["answers"] = a_list[:]
         results[sample_idx]["model_answers"] = a_list_model[:]
 
-        results_list["questions"].extend(q_list[:])
-        results_list["answers"].extend(a_list[:])
-        results_list["model_answers"].extend(a_list_model[:])
-
         json.dump(results, open(args.save_path, "w"), indent=4)
-        json.dump(
-            results_list,
-            open(
-                os.path.join(
-                    os.path.dirname(args.save_path),
-                    os.path.basename(args.save_path).replace("answer", "answer_list"),
-                ),
-                "w",
-            ),
-            indent=4,
-        )
+
+    return results
 
 
-predict()
-results_list = json.load(
-    open(
-        os.path.join(
-            os.path.dirname(args.save_path),
-            os.path.basename(args.save_path).replace("answer", "answer_list"),
-        )
-    )
+results = predict()
+results_list = {"questions": [], "answers": [], "model_answers": []}
+for result in results.values():
+    for key, values in results_list.items():
+        values.extend(result[key])
+
+answer_list_path = os.path.join(
+    os.path.dirname(args.save_path),
+    os.path.basename(args.save_path).replace("answer", "answer_list"),
 )
-for i, ans in enumerate(results_list["answers"]):
-    results_list["answers"][i] = [results_list["answers"][i]]
-score_dict = evaluate_with_gt(results_list["model_answers"], results_list["answers"])
+with open(answer_list_path, "w") as output:
+    json.dump(results_list, output, indent=4)
+
+score_dict = evaluate_with_gt(
+    results_list["model_answers"], [[ans] for ans in results_list["answers"]]
+)
 json.dump(
     score_dict,
     open(
